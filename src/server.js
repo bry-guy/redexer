@@ -24,7 +24,9 @@ server.listen(port, host, () => {
 });
 
 for (const sig of ["SIGTERM", "SIGINT"]) {
-  process.on(sig, () => {
+  process.on(sig, async () => {
+    server.close();
+    await server.finishRuns();
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 5000).unref();
   });
