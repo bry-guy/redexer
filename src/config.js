@@ -4,7 +4,9 @@ import { existsSync, readFileSync } from "node:fs";
 const ACTION_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 const K8S_NAME = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
-const SUPPORTED_OPS = new Set(["k8s-rollout-restart"]);
+const SUPPORTED_OPS = new Set(["k8s-rollout-restart", "ssh-action"]);
+// No leading "-", which ssh would read as an option.
+const SSH_NAME = /^[a-z0-9][a-z0-9._-]{0,252}$/;
 
 function parseScalar(raw) {
   const s = raw.trim();
@@ -165,6 +167,16 @@ export function normalizeActionsConfig(raw) {
         targetName,
         cooldownMs,
       });
+    } else if (op === "ssh-action") {
+      const host = String(spec.host ?? "").trim();
+      const user = String(spec.user ?? "infra-actions").trim();
+      const remoteName = String(spec.remoteName ?? name).trim();
+      const port = Number(spec.port ?? 22);
+      if (!SSH_NAME.test(host)) throw new Error(`Action "${name}": invalid host "${host}"`);
+      if (!SSH_NAME.test(user)) throw new Error(`Action "${name}": invalid user "${user}"`);
+      if (!ACTION_NAME.test(remoteName)) throw new Error(`Action "${name}": invalid remoteName "${remoteName}"`);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Action "${name}": invalid port`);
+      actions.set(name, { name, op, host, user, port, remoteName, cooldownMs });
     }
   }
   if (actions.size === 0) throw new Error("Actions config must define at least one action");
