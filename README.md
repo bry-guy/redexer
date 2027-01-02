@@ -40,7 +40,11 @@ CronJobs, webhooks, `curl`) can invoke an allowed action via `POST /actions/<nam
 ## Built-in ops
 
 - `k8s-rollout-restart`: patches only `spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"]`
-  on the allowlisted Kubernetes Deployment or StatefulSet using the pod's mounted ServiceAccount token.
+  on the allowlisted Kubernetes Deployment, StatefulSet, or DaemonSet using the pod's mounted ServiceAccount token.
+
+- `k8s-clean-failed-jobs`: lists `batch/v1` Jobs in an allowlisted namespace (optional `labelSelector`) and deletes
+  only non-active, non-succeeded failed Jobs older than `minAge` (default `1h`), up to `maxDelete` per call (default `20`),
+  using `propagationPolicy=Background`.
 
 - `ssh-action`: asks a host to run an action that is installed there.
   ```yaml
@@ -57,6 +61,21 @@ CronJobs, webhooks, `curl`) can invoke an allowed action via `POST /actions/<nam
 
   Runs live in memory. On a restart the server waits for actions that are running, so give the pod a long enough
   `terminationGracePeriodSeconds`.
+
+- `ssh-probe`: synchronous read-only SSH probe for forced-command host diagnostics.
+  ```yaml
+  actions:
+    diag-worker-0:
+      op: ssh-probe
+      host: 192.168.1.93
+      user: labrat-ro
+      probe: health
+      timeout: 30s
+      cooldown: 30s
+  ```
+  It connects as `labrat-ro` (`user`) with strict host-key checking and sends only the single zero-arg token `probe`
+  (defaults to the action name), returning `{ host, probe, output }` synchronously in HTTP `200` (capped at 64 KB).
+  The host must force a read-only dispatcher in `authorized_keys` with no `sudo`.
 
 ## Development
 

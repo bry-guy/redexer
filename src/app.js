@@ -1,7 +1,9 @@
 import http from "node:http";
 import { authenticateBearer } from "./config.js";
+import { createK8sCleanFailedJobsOp } from "./ops/k8s-clean-failed-jobs.js";
 import { createK8sRolloutRestartOp } from "./ops/k8s-rollout-restart.js";
 import { createSshActionOp } from "./ops/ssh-action.js";
+import { createSshProbeOp } from "./ops/ssh-probe.js";
 import { createRuns } from "./runs.js";
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -49,7 +51,12 @@ function readBody(req, maxBytes = MAX_BODY_BYTES) {
 export function createRedexerServer({
   actions,
   tokens,
-  ops = { "k8s-rollout-restart": createK8sRolloutRestartOp(), "ssh-action": createSshActionOp() },
+  ops = {
+    "k8s-rollout-restart": createK8sRolloutRestartOp(),
+    "k8s-clean-failed-jobs": createK8sCleanFailedJobsOp(),
+    "ssh-action": createSshActionOp(),
+    "ssh-probe": createSshProbeOp(),
+  },
   now = Date.now,
   log = (entry) => console.log(JSON.stringify(entry)),
 }) {
@@ -221,7 +228,12 @@ export function createRedexerServer({
         error: message,
         durationMs: now() - startedAt,
       });
-      return sendJson(res, 502, { ok: false, error: "action_failed", message });
+      return sendJson(res, 502, {
+        ok: false,
+        error: "action_failed",
+        message,
+        ...(typeof err?.output === "string" ? { output: err.output } : {}),
+      });
     } finally {
       inFlight.delete(actionName);
     }
