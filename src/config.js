@@ -4,7 +4,8 @@ import { existsSync, readFileSync } from "node:fs";
 const ACTION_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 const K8S_NAME = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
-const SUPPORTED_OPS = new Set(["k8s-rollout-restart", "ssh-action"]);
+const SUPPORTED_OPS = new Set(["k8s-rollout-restart", "k8s-clean-failed-jobs", "ssh-action", "ssh-probe"]);
+const LABEL_SELECTOR = /^[a-zA-Z0-9._/=,-]{1,256}$/;
 // No leading "-", which ssh would read as an option.
 const SSH_NAME = /^[a-z0-9][a-z0-9._-]{0,252}$/;
 
@@ -132,6 +133,83 @@ export function parseDurationMs(value, fallbackMs = 15 * 60_000) {
   return n * 3600_000;
 }
 
+function normalizeRolloutRestartAction(name, spec, cooldownMs) {
+  const namespace = String(spec.namespace ?? "").trim();
+  if (!K8S_NAME.test(namespace)) throw new Error(`Action "${name}": invalid namespace "${namespace}"`);
+  const deployment = spec.deployment != null ? String(spec.deployment).trim() : "";
+  const statefulset = spec.statefulset != null ? String(spec.statefulset).trim() : "";
+  const daemonset = spec.daemonset != null ? String(spec.daemonset).trim() : "";
+  const targets = [
+    ["deployments", deployment],
+    ["statefulsets", statefulset],
+    ["daemonsets", daemonset],
+  ].filter(([, value]) => Boolean(value));
+  if (targets.length !== 1) {
+    throw new Error(`Action "${name}": set exactly one of deployment, statefulset, or daemonset`);
+  }
+  const [[kind, targetName]] = targets;
+  if (!K8S_NAME.test(targetName)) throw new Error(`Action "${name}": invalid target "${targetName}"`);
+  return { name, op: "k8s-rollout-restart", namespace, kind, targetName, cooldownMs };
+}
+
+function normalizeCleanFailedJobsAction(name, spec, cooldownMs) {
+  const namespace = String(spec.namespace ?? "").trim();
+  if (!K8S_NAME.test(namespace)) throw new Error(`Action "${name}": invalid namespace "${namespace}"`);
+  const labelSelector = spec.labelSelector != null ? String(spec.labelSelector).trim() : "";
+  if (labelSelector && !LABEL_SELECTOR.test(labelSelector)) {
+    throw new Error(`Action "${name}": invalid labelSelector "${labelSelector}"`);
+  }
+  const minAgeMs = parseDurationMs(spec.minAge, 3600_000);
+  const maxDelete = Number(spec.maxDelete ?? 20);
+  if (!Number.isInteger(maxDelete) || maxDelete < 1 || maxDelete > 100) {
+    throw new Error(`Action "${name}": maxDelete must be an integer between 1 and 100`);
+  }
+  return {
+    name,
+    op: "k8s-clean-failed-jobs",
+    namespace,
+    ...(labelSelector ? { labelSelector } : {}),
+    minAgeMs,
+    maxDelete,
+    cooldownMs,
+  };
+}
+
+function normalizeSshTarget(name, spec, defaultUser) {
+  const host = String(spec.host ?? "").trim();
+  const user = String(spec.user ?? defaultUser).trim();
+  const port = Number(spec.port ?? 22);
+  if (!SSH_NAME.test(host)) throw new Error(`Action "${name}": invalid host "${host}"`);
+  if (!SSH_NAME.test(user)) throw new Error(`Action "${name}": invalid user "${user}"`);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Action "${name}": invalid port`);
+  return { host, user, port };
+}
+
+function normalizeSshAction(name, spec, cooldownMs) {
+  const target = normalizeSshTarget(name, spec, "infra-actions");
+  const remoteName = String(spec.remoteName ?? name).trim();
+  if (!ACTION_NAME.test(remoteName)) throw new Error(`Action "${name}": invalid remoteName "${remoteName}"`);
+  return { name, op: "ssh-action", ...target, remoteName, cooldownMs };
+}
+
+function normalizeSshProbeAction(name, spec, cooldownMs) {
+  const target = normalizeSshTarget(name, spec, "labrat-ro");
+  const probe = String(spec.probe ?? name).trim();
+  const timeoutMs = parseDurationMs(spec.timeout, 30_000);
+  if (!ACTION_NAME.test(probe)) throw new Error(`Action "${name}": invalid probe "${probe}"`);
+  if (timeoutMs < 1000 || timeoutMs > 120_000) {
+    throw new Error(`Action "${name}": timeout must be between 1s and 120s`);
+  }
+  return { name, op: "ssh-probe", ...target, probe, timeoutMs, cooldownMs };
+}
+
+const ACTION_NORMALIZERS = {
+  "k8s-rollout-restart": normalizeRolloutRestartAction,
+  "k8s-clean-failed-jobs": normalizeCleanFailedJobsAction,
+  "ssh-action": normalizeSshAction,
+  "ssh-probe": normalizeSshProbeAction,
+};
+
 export function normalizeActionsConfig(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Actions config must be an object");
@@ -148,36 +226,9 @@ export function normalizeActionsConfig(raw) {
     }
     const op = String(spec.op ?? "").trim();
     if (!SUPPORTED_OPS.has(op)) throw new Error(`Action "${name}": unsupported op "${op}"`);
-    const cooldownMs = parseDurationMs(spec.cooldown, 15 * 60_000);
-    if (op === "k8s-rollout-restart") {
-      const namespace = String(spec.namespace ?? "").trim();
-      if (!K8S_NAME.test(namespace)) throw new Error(`Action "${name}": invalid namespace "${namespace}"`);
-      const deployment = spec.deployment != null ? String(spec.deployment).trim() : "";
-      const statefulset = spec.statefulset != null ? String(spec.statefulset).trim() : "";
-      if (Boolean(deployment) === Boolean(statefulset)) {
-        throw new Error(`Action "${name}": set exactly one of deployment or statefulset`);
-      }
-      const targetName = deployment || statefulset;
-      if (!K8S_NAME.test(targetName)) throw new Error(`Action "${name}": invalid target "${targetName}"`);
-      actions.set(name, {
-        name,
-        op,
-        namespace,
-        kind: deployment ? "deployments" : "statefulsets",
-        targetName,
-        cooldownMs,
-      });
-    } else if (op === "ssh-action") {
-      const host = String(spec.host ?? "").trim();
-      const user = String(spec.user ?? "infra-actions").trim();
-      const remoteName = String(spec.remoteName ?? name).trim();
-      const port = Number(spec.port ?? 22);
-      if (!SSH_NAME.test(host)) throw new Error(`Action "${name}": invalid host "${host}"`);
-      if (!SSH_NAME.test(user)) throw new Error(`Action "${name}": invalid user "${user}"`);
-      if (!ACTION_NAME.test(remoteName)) throw new Error(`Action "${name}": invalid remoteName "${remoteName}"`);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Action "${name}": invalid port`);
-      actions.set(name, { name, op, host, user, port, remoteName, cooldownMs });
-    }
+    const defaultCooldownMs = op === "ssh-probe" ? 30_000 : 15 * 60_000;
+    const cooldownMs = parseDurationMs(spec.cooldown, defaultCooldownMs);
+    actions.set(name, ACTION_NORMALIZERS[op](name, spec, cooldownMs));
   }
   if (actions.size === 0) throw new Error("Actions config must define at least one action");
   return actions;
